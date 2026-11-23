@@ -24,6 +24,7 @@ fn crm_movie_parses_a_real_clip() {
     let mut movie = CrmMovie::load(f).expect("CrmMovie::load");
 
     assert!(movie.frame_count() > 0, "video frames present");
+    assert_eq!(movie.readable_frame_count(), movie.frame_count(), "an intact clip holds every frame whole");
 
     // The SDK headers the decode path feeds to `CrmGetImage`.
     let craw = movie.craw_entry();

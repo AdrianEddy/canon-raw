@@ -85,6 +85,20 @@ impl<R: Read + Seek> CrmMovie<R> {
         self.inner.timed_meta_count()
     }
 
+    /// Number of leading frames the file actually holds whole: frames `0..n`
+    /// whose compressed video sample and timed-metadata sample (the two halves
+    /// `CrmGetImage` is handed) both lie inside the file.
+    ///
+    /// Equal to [`frame_count`](Self::frame_count) for an intact clip. Smaller
+    /// for a recording cut short — a copy taken while it was still being written,
+    /// a full card, a partial transfer — whose `moov` still lists every frame
+    /// recorded. A decoder that plays up to this count reaches its end instead
+    /// of failing on the first missing frame. See
+    /// [`CrmContainer::readable_frame_count`].
+    pub fn readable_frame_count(&self) -> u64 {
+        self.inner.readable_frame_count()
+    }
+
     /// Size of the compressed video frame at `frame_no`, in bytes.
     pub fn compressed_frame_size(&self, frame_no: u64) -> Result<u32> {
         self.inner.compressed_frame_size(frame_no).map_err(map_err)

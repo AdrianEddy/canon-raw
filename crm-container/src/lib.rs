@@ -38,13 +38,17 @@
 //!
 //! Every size the file states is checked against the file before memory is
 //! allocated for it: a box must end inside its parent (a top-level box inside the
-//! file), a sample table may not declare more samples than the file has room for,
-//! and a sample is read only when it lies inside the file. Buffers sized from the
-//! file are reserved fallibly, so a size that is merely huge comes back as an
-//! [`Io`](CrmContainerError::Io) error of kind `OutOfMemory` rather than aborting
-//! the process. A recording cut short (copied while incomplete, or by a full card)
-//! still loads when its `moov` is intact; [`CrmContainer::readable_frame_count`]
-//! says how many of its frames the file actually holds.
+//! file), a video or timed-metadata sample table may not declare more samples than
+//! the file has room for, and a sample is read only when it lies inside the file.
+//! The LPCM audio track's table is held per chunk, so what it takes is bounded by
+//! its sample-table boxes' bytes, whatever sample count they state. Buffers sized
+//! from the file are reserved fallibly, so a size that is merely huge comes back
+//! as an [`Io`](CrmContainerError::Io) error of kind `OutOfMemory` rather than
+//! aborting the process. A recording cut short (copied while incomplete, or by a
+//! full card) still loads when its `moov` is intact;
+//! [`CrmContainer::readable_frame_count`] and
+//! [`CrmContainer::readable_audio_sample_count`] say how many of its frames and
+//! audio samples the file actually holds.
 
 use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::OnceLock;
@@ -168,14 +172,14 @@ pub struct CrmContainer<R> {
     video_samples: Vec<Sample>,
     timed_meta_samples: Vec<Sample>,
     /// The `soun` track's sample-table box (`stbl`) bytes (empty if no audio
-    /// track). Its per-sample table is built from them on first use
-    /// ([`audio_table`]): at 16 bytes a sample, a long clip's LPCM table runs to
-    /// hundreds of MB, which a reader that never touches the audio (a video
-    /// decoder) should not hold.
+    /// track). Its table is built from them on first use ([`audio_table`]), so a
+    /// reader that never touches the audio (a video decoder) decodes none of it.
     audio_stbl: Vec<u8>,
-    /// The `soun` track's per-sample table, once built (empty if no audio track,
-    /// or when its tables do not parse: the audio is optional).
-    audio_samples: OnceLock<Vec<Sample>>,
+    /// The `soun` track's table, once built: one entry per chunk, never one per
+    /// sample (an LPCM track lists every sample-frame, 48 000 a second), so its
+    /// size follows the chunk-table bytes (see [`AudioTable`]). Empty if there is
+    /// no audio track, or when its tables do not parse: the audio is optional.
+    audio: OnceLock<AudioTable>,
     /// The parsed LPCM audio format (`None` if no audio track / unparseable).
     audio_format: Option<AudioFormat>,
     /// The audio media timescale (`= sample rate`); `0` if no audio track.
@@ -314,7 +318,7 @@ impl<R: Read + Seek> CrmContainer<R> {
             video_samples,
             timed_meta_samples,
             audio_stbl,
-            audio_samples: OnceLock::new(),
+            audio: OnceLock::new(),
             audio_format,
             audio_timescale,
             cmp1,
@@ -347,27 +351,28 @@ impl<R: Read + Seek> CrmContainer<R> {
     }
 
     /// Number of leading video frames the file actually holds: frames `0..n` whose
-    /// compressed sample lies wholly inside the file and — when the movie has a
-    /// timed-metadata track — whose timed-metadata sample exists and lies inside
-    /// the file too.
+    /// compressed sample lies wholly inside the file, as does their timed-metadata
+    /// sample wherever the timed-metadata index lists one.
     ///
-    /// Equal to [`frame_count`](Self::frame_count) for an intact clip whose
-    /// timed-metadata track is index-parallel with its video. Smaller for a
-    /// recording cut short (a copy taken while it was still being written, a full
-    /// card, a partial transfer), whose `moov` still describes every frame
-    /// recorded, and for a timed-metadata track with fewer samples than the video.
-    /// A decoder that plays up to this count reaches its end instead of failing on
-    /// the first missing frame.
+    /// Equal to [`frame_count`](Self::frame_count) for an intact clip. Smaller for
+    /// a recording cut short (a copy taken while it was still being written, a
+    /// full card, a partial transfer), whose `moov` still describes every frame
+    /// recorded while the file ends early: the count stops at the first frame
+    /// whose video sample, or listed timed-metadata sample, runs past the end.
+    /// A timed-metadata index that is not parallel to the video, listing fewer
+    /// samples than there are frames, is no such cut: a frame past its last
+    /// sample has no metadata the file could be missing, and counts when its
+    /// video is inside the file. A decoder that plays up to this count reaches
+    /// its end instead of failing on the first missing frame.
     ///
     /// Measured against the file length seen at [`load`](Self::load), or later by
     /// a sample read that found the file had grown. O(frames), no I/O.
     pub fn readable_frame_count(&self) -> u64 {
-        let in_file = |s: &Sample| s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= self.file_len);
-        let has_meta = !self.timed_meta_samples.is_empty();
+        let in_file = |s: &Sample| sample_in_file(s, self.file_len);
         self.video_samples
             .iter()
             .enumerate()
-            .take_while(|&(i, v)| in_file(v) && (!has_meta || self.timed_meta_samples.get(i).is_some_and(in_file)))
+            .take_while(|&(i, v)| in_file(v) && self.timed_meta_samples.get(i).is_none_or(in_file))
             .count() as u64
     }
 
@@ -490,9 +495,30 @@ impl<R: Read + Seek> CrmContainer<R> {
         self.audio_format
     }
 
-    /// Number of audio samples (LPCM sample-table entries; `0` if no audio).
+    /// Number of audio samples: the LPCM sample-frames the track's sample tables
+    /// place in its chunks (`0` if no audio). The audio table is built on first
+    /// use; O(1) after that.
     pub fn audio_sample_count(&self) -> usize {
-        audio_table(&self.audio_samples, &self.audio_stbl, self.file_len).len()
+        // At most `u32::MAX`: `stsz` counts its samples in a `u32`.
+        audio_table(&self.audio, &self.audio_stbl).samples as usize
+    }
+
+    /// Number of leading audio samples the file actually holds: samples `0..n`
+    /// that lie wholly inside the file.
+    ///
+    /// Equal to [`audio_sample_count`](Self::audio_sample_count) for an intact
+    /// clip. Smaller for a recording cut short, whose `moov` still describes every
+    /// sample recorded (see [`readable_frame_count`](Self::readable_frame_count)).
+    /// A reader that plays up to this count reaches the end of the sound the file
+    /// holds instead of failing on the first missing sample.
+    ///
+    /// Measured against the file length seen at [`load`](Self::load), or later by
+    /// a sample read that found the file had grown. No I/O, and O(chunks): every
+    /// chunk up to the one the file ends in counts whole, and that one counts the
+    /// samples that end before the file does. The audio table is built on first
+    /// use, as by [`audio_sample_count`](Self::audio_sample_count).
+    pub fn readable_audio_sample_count(&self) -> usize {
+        audio_table(&self.audio, &self.audio_stbl).readable(self.file_len) as usize
     }
 
     /// The audio media timescale (equals the LPCM sample rate); `0` if no audio.
@@ -501,69 +527,68 @@ impl<R: Read + Seek> CrmContainer<R> {
     }
 
     /// Read the audio sample at `index` into the caller-owned `buf` (resized to
-    /// the sample size). Returns the bytes written.
+    /// the sample size). Returns the bytes written. Errors as
+    /// [`read_audio_samples_into`](Self::read_audio_samples_into).
     pub fn read_audio_sample_into(&mut self, index: usize, buf: &mut Vec<u8>) -> Result<usize> {
-        let table = audio_table(&self.audio_samples, &self.audio_stbl, self.file_len);
-        let s = sample_at(table, index as u64)?;
-        ensure_in_file(&mut self.reader, &mut self.file_len, s, "audio sample", index as u64)?;
-        buf.clear();
-        grow_zeroed(buf, u64::from(s.size))?;
-        read_sample_into(&mut self.reader, &mut self.file_len, table, "audio sample", index as u64, buf)
+        self.read_audio_samples_into(index, 1, buf)
     }
 
     /// Read a **contiguous run** of `count` audio samples starting at `start`
     /// into `buf` (cleared first), returning the total bytes written.
     ///
-    /// LPCM sample tables store consecutive samples back-to-back within a `stco`
-    /// chunk (`offset[i+1] == offset[i] + size[i]`), so this coalesces each
-    /// maximal contiguous span into a **single** `seek` + `read_exact` — reading
-    /// a whole chunk's worth of samples in one I/O instead of one per sample.
-    /// The per-sample [`read_audio_sample_into`](Self::read_audio_sample_into)
-    /// is O(count) syscalls; this is O(number of chunk spans) (typically 1–2 for
-    /// a few hundred samples), which matters because LPCM samples are tiny
-    /// (e.g. 3 bytes for mono 24-bit) and a playback buffer covers hundreds of
-    /// them.
+    /// A chunk's samples lie back to back in the file, so the run is read a chunk
+    /// span at a time: a **single** `seek` + `read_exact` for each chunk it
+    /// touches, and one for consecutive chunks whose bytes adjoin, instead of one
+    /// per sample. That matters because LPCM samples are tiny (3 bytes for mono
+    /// 24-bit) and a playback buffer covers hundreds of them. The chunk holding
+    /// `start` is found by binary search, O(log chunks).
     ///
     /// The bytes are the raw interleaved container layout (endianness / width per
     /// [`audio_format`](Self::audio_format)); the caller normalises them.
+    ///
+    /// # Errors
+    ///
+    /// [`FrameOutOfRange`](CrmContainerError::FrameOutOfRange) when the run ends
+    /// past the track; [`Io`](CrmContainerError::Io) `UnexpectedEof` when a span
+    /// of it runs past the end of the file (checked before its bytes are
+    /// allocated), `OutOfMemory` when `buf` can't grow to hold it.
     pub fn read_audio_samples_into(&mut self, start: usize, count: usize, buf: &mut Vec<u8>) -> Result<usize> {
         buf.clear();
         if count == 0 {
             return Ok(0);
         }
-        let table = audio_table(&self.audio_samples, &self.audio_stbl, self.file_len);
+        let table = audio_table(&self.audio, &self.audio_stbl);
         let end = start
             .checked_add(count)
-            .ok_or(CrmContainerError::FrameOutOfRange { index: u64::MAX, count: table.len() as u64 })?;
-        if end > table.len() {
-            return Err(CrmContainerError::FrameOutOfRange { index: end as u64 - 1, count: table.len() as u64 });
+            .ok_or(CrmContainerError::FrameOutOfRange { index: u64::MAX, count: table.samples })?
+            as u64;
+        if end > table.samples {
+            return Err(CrmContainerError::FrameOutOfRange { index: end - 1, count: table.samples });
         }
 
-        let mut total = 0usize;
-        let mut i = start;
+        // The span to read next; a chunk span that starts where it ends joins it.
+        let mut pending: Option<AudioSpan> = None;
+        let mut chunk = table.chunk_of(start as u64);
+        let mut i = start as u64;
         while i < end {
-            // Extend the run while the next sample sits immediately after the
-            // current span in the file.
-            let run_off = table[i].offset;
-            let mut run_len = table[i].size as u64;
-            let mut j = i + 1;
-            while j < end && run_off.checked_add(run_len) == Some(table[j].offset) {
-                run_len += table[j].size as u64;
-                j += 1;
+            let c = &table.chunks[chunk];
+            let to = end.min(c.first + u64::from(c.samples));
+            let (offset, len) = table.span(c, i, to);
+            match &mut pending {
+                Some(p) if p.offset.checked_add(p.len) == Some(offset) => p.len = p.len.saturating_add(len),
+                _ => {
+                    if let Some(p) = pending.replace(AudioSpan { offset, len, first: i }) {
+                        read_audio_span(&mut self.reader, &mut self.file_len, p, buf)?;
+                    }
+                }
             }
-            // The whole run must lie inside the file before its bytes are allocated:
-            // a run is at most `count` table entries, but each entry's size is the
-            // file's word.
-            check_span_in_file(&mut self.reader, &mut self.file_len, run_off, run_len, "audio samples", i as u64)?;
-            let at = buf.len();
-            grow_zeroed(buf, run_len)?;
-            let span = run_len as usize;
-            self.reader.seek(SeekFrom::Start(run_off))?;
-            self.reader.read_exact(&mut buf[at..at + span])?;
-            total += span;
-            i = j;
+            i = to;
+            chunk += 1;
         }
-        Ok(total)
+        if let Some(p) = pending {
+            read_audio_span(&mut self.reader, &mut self.file_len, p, buf)?;
+        }
+        Ok(buf.len())
     }
 
     /// Consume the container, returning the underlying reader.
@@ -700,21 +725,21 @@ fn find_track_body<'a>(moov_body: &'a [u8], handler: &[u8; 4]) -> Option<TrackBo
     None
 }
 
+/// The audio track's table from its `stbl` bytes, built on the first call and
+/// kept (empty if there is no audio track or its tables do not parse: the audio
+/// is optional, so a bad audio track never fails a load).
+fn audio_table<'a>(cell: &'a OnceLock<AudioTable>, stbl: &[u8]) -> &'a AudioTable {
+    cell.get_or_init(
+        || if stbl.is_empty() { AudioTable::default() } else { AudioTable::build(stbl).unwrap_or_default() },
+    )
+}
+
 /// Parse the LPCM [`AudioFormat`] out of a `soun` track's raw `stbl`, via a
 /// tolerant manual walk of the `stsd` AudioSampleEntry (mirroring the video
 /// `CRAW` recovery: `mp4-atom`'s strict `Stsd` decode is bypassed so private /
 /// QuickTime-flavoured entries don't reject the whole tree). Reads the v0
 /// AudioSampleEntry fields; endianness derives from the fourcc. Returns `None`
 /// (skip audio) on any structural problem.
-/// The audio track's per-sample table from its `stbl` bytes, built on the first
-/// call and kept (empty if there is no audio track or its tables do not parse:
-/// the audio is optional, so a bad audio track never fails a load).
-fn audio_table<'a>(cell: &'a OnceLock<Vec<Sample>>, stbl: &[u8], file_len: u64) -> &'a [Sample] {
-    cell.get_or_init(
-        || if stbl.is_empty() { Vec::new() } else { build_sample_table(stbl, file_len).unwrap_or_default() },
-    )
-}
-
 fn parse_audio_format(stbl: &[u8]) -> Option<AudioFormat> {
     // `stsd` body: version/flags(4) + entry_count(4), then the sample entries.
     // The first sample entry box begins at offset 8.
@@ -812,19 +837,20 @@ fn fourcc_str(name: &[u8; 4]) -> String {
     String::from_utf8_lossy(name).into_owned()
 }
 
-/// Build the per-sample `(offset, size)` table from the standard sample-table
-/// leaf boxes (`stsz` / `stsc` / `stco`|`co64`), each decoded via `mp4-atom`.
-/// CRM is intra-only with one sample-per-chunk in practice, but the full `stsc`
-/// run-length walk is honoured.
+/// Build the per-sample `(offset, size)` table of the video or timed-metadata
+/// track from the standard sample-table leaf boxes (`stsz` / `stsc` /
+/// `stco`|`co64`), each decoded via `mp4-atom`. CRM is intra-only with one
+/// sample-per-chunk in practice, but the full `stsc` run-length walk is honoured.
 ///
 /// The leaf tables themselves are bounded by their box bytes (`mp4-atom` reads
 /// each entry from the box, so a count larger than the box ends the decode with
 /// an error). The one count that is not is an identical-size `stsz`'s, a bare
 /// `u32` that the table built here would hold 16 bytes per sample of: a track
 /// declaring more samples than `file_len` has 16-byte units is refused as
-/// [`Parse`](CrmContainerError::Parse) (a real track has far fewer — even 16-bit
-/// mono audio takes 2 bytes per sample, and a CRM's video dwarfs its audio), so
-/// the table never takes more memory than the file is long.
+/// [`Parse`](CrmContainerError::Parse) (a real one has far fewer: each of its
+/// samples is a frame, or a frame's metadata, of kilobytes), so the table never
+/// takes more memory than the file is long. The LPCM audio track, whose samples
+/// are a few bytes each, is held per chunk instead ([`AudioTable`]).
 fn build_sample_table(stbl: &[u8], file_len: u64) -> Result<Vec<Sample>> {
     let stsz = decode_leaf::<Stsz>(stbl, b"stsz")?.ok_or(CrmContainerError::MissingBox("stsz (sample sizes)"))?;
     let stsc = decode_leaf::<Stsc>(stbl, b"stsc")?.ok_or(CrmContainerError::MissingBox("stsc (sample-to-chunk)"))?;
@@ -851,19 +877,7 @@ fn build_sample_table(stbl: &[u8], file_len: u64) -> Result<Vec<Sample>> {
     let mut samples = Vec::new();
     samples.try_reserve_exact(count).map_err(|e| out_of_memory(format!("a sample table of {count} entries: {e}")))?;
     let mut si = 0usize;
-    // `stsc` runs, walked in step with the chunks (both ascend), so the walk is
-    // O(chunks + runs) whatever the file says.
-    let mut run = 0usize;
-    let mut spc = 1u32;
-    for (ci, &chunk_off) in chunk_offsets.iter().enumerate() {
-        let chunk_1based = (ci as u64 + 1).min(u64::from(u32::MAX)) as u32;
-        while let Some(e) = stsc.entries.get(run) {
-            if e.first_chunk > chunk_1based {
-                break;
-            }
-            spc = e.samples_per_chunk;
-            run += 1;
-        }
+    for (chunk_off, spc) in chunk_sample_counts(&chunk_offsets, &stsc) {
         let mut off = chunk_off;
         for _ in 0..spc {
             if si >= count {
@@ -883,6 +897,212 @@ fn build_sample_table(stbl: &[u8], file_len: u64) -> Result<Vec<Sample>> {
     Ok(samples)
 }
 
+/// Each chunk's file offset with the number of samples `stsc` puts in it, in
+/// chunk order (a chunk before `stsc`'s first run holds one). The runs are walked
+/// in step with the chunks (both ascend), so the walk is O(chunks + runs)
+/// whatever the file says.
+fn chunk_sample_counts<'a>(chunk_offsets: &'a [u64], stsc: &'a Stsc) -> impl Iterator<Item = (u64, u32)> + 'a {
+    let mut run = 0usize;
+    let mut spc = 1u32;
+    chunk_offsets.iter().enumerate().map(move |(ci, &chunk_off)| {
+        let chunk_1based = (ci as u64 + 1).min(u64::from(u32::MAX)) as u32;
+        while let Some(e) = stsc.entries.get(run) {
+            if e.first_chunk > chunk_1based {
+                break;
+            }
+            spc = e.samples_per_chunk;
+            run += 1;
+        }
+        (chunk_off, spc)
+    })
+}
+
+/// The LPCM audio track's sample table, held per chunk.
+///
+/// An LPCM track's `stsz` lists one sample per sample-frame (Canon's bodies write
+/// 3-byte mono `in24` at 48 kHz, in chunks of 23 040), so a table of one entry
+/// per sample would grow with the recording's length, 768 KB a second at 16
+/// bytes an entry, and with the sample count the file states rather than the
+/// bytes it holds. A chunk's samples lie back to back from its offset, so one
+/// entry per chunk says where every sample is: the table takes what the
+/// `stco`/`co64` box does, plus, only for a track whose `stsz` lists each
+/// sample's size, 8 bytes a listed size. Either way it is bounded by box bytes
+/// already read, so it needs no bound from the file's length, and a recording
+/// cut short keeps its whole index however little of it the file holds.
+#[derive(Debug, Default)]
+struct AudioTable {
+    /// The chunks that hold samples, in sample order.
+    chunks: Vec<AudioChunk>,
+    /// The samples' sizes.
+    sizes: AudioSizes,
+    /// The samples the chunks hold: the sum of their counts.
+    samples: u64,
+}
+
+/// One chunk of the audio track: `samples` samples back to back from `offset`.
+#[derive(Debug, Clone, Copy)]
+struct AudioChunk {
+    /// Absolute file offset of the chunk's first sample.
+    offset: u64,
+    /// The track's index of the chunk's first sample.
+    first: u64,
+    /// The samples in the chunk, never `0`.
+    samples: u32,
+    /// The chunk's length in bytes: its samples' sizes, summed.
+    len: u64,
+}
+
+/// The audio samples' sizes.
+#[derive(Debug)]
+enum AudioSizes {
+    /// Every sample is this many bytes: an identical-size `stsz`, which every
+    /// Canon body writes.
+    Identical(u32),
+    /// Where each sample ends, in bytes from the start of its chunk: a `stsz`
+    /// listing each sample's size, summed per chunk, so any sample's place is one
+    /// lookup.
+    PerSample(Vec<u64>),
+}
+
+impl Default for AudioSizes {
+    fn default() -> Self {
+        Self::Identical(0)
+    }
+}
+
+/// A span of audio bytes to read: `len` bytes at `offset`, starting with sample
+/// `first`.
+#[derive(Debug, Clone, Copy)]
+struct AudioSpan {
+    offset: u64,
+    len: u64,
+    first: u64,
+}
+
+impl AudioTable {
+    /// Build the table from a `soun` track's `stbl`: the chunks from
+    /// `stco`/`co64` with the samples `stsc` puts in each, and the sizes from
+    /// `stsz`. Samples past the last chunk the tables can place are dropped, and
+    /// so are a chunk table's chunks past the last sample. O(chunks + runs) for
+    /// an identical-size `stsz`, plus O(samples) for one that lists each size.
+    fn build(stbl: &[u8]) -> Result<Self> {
+        let stsz = decode_leaf::<Stsz>(stbl, b"stsz")?.ok_or(CrmContainerError::MissingBox("stsz (sample sizes)"))?;
+        let stsc =
+            decode_leaf::<Stsc>(stbl, b"stsc")?.ok_or(CrmContainerError::MissingBox("stsc (sample-to-chunk)"))?;
+        let chunk_offsets = read_chunk_offsets(stbl)?;
+
+        let (count, identical, listed): (u64, Option<u32>, Vec<u32>) = match stsz.samples {
+            StszSamples::Identical { count, size } => (u64::from(count), Some(size), Vec::new()),
+            StszSamples::Different { sizes } => (sizes.len() as u64, None, sizes),
+        };
+        let mut chunks = Vec::new();
+        let most = chunk_offsets.len().min(usize::try_from(count).unwrap_or(usize::MAX));
+        chunks
+            .try_reserve_exact(most)
+            .map_err(|e| out_of_memory(format!("an audio chunk table of {most} entries: {e}")))?;
+        let mut ends = Vec::new();
+        ends.try_reserve_exact(listed.len())
+            .map_err(|e| out_of_memory(format!("an audio size table of {} entries: {e}", listed.len())))?;
+
+        let mut placed = 0u64;
+        for (offset, per_chunk) in chunk_sample_counts(&chunk_offsets, &stsc) {
+            if placed >= count {
+                break;
+            }
+            // At most `per_chunk`, so it fits the `u32` it came from.
+            let samples = u64::from(per_chunk).min(count - placed);
+            if samples == 0 {
+                continue;
+            }
+            // Under 2^64 either way: under 2^32 samples of under 2^32 bytes.
+            let len = match identical {
+                Some(size) => samples * u64::from(size),
+                None => {
+                    // `placed + samples <= count == listed.len()`.
+                    let mut end = 0u64;
+                    for &size in &listed[placed as usize..(placed + samples) as usize] {
+                        end += u64::from(size);
+                        ends.push(end);
+                    }
+                    end
+                }
+            };
+            chunks.push(AudioChunk { offset, first: placed, samples: samples as u32, len });
+            placed += samples;
+        }
+        let sizes = identical.map_or(AudioSizes::PerSample(ends), AudioSizes::Identical);
+        Ok(Self { chunks, sizes, samples: placed })
+    }
+
+    /// The index in [`chunks`](Self::chunks) of the chunk holding sample
+    /// `sample`, which must be below [`samples`](Self::samples). O(log chunks).
+    fn chunk_of(&self, sample: u64) -> usize {
+        // The first chunk starts at sample 0, so at least one precedes `sample`.
+        self.chunks.partition_point(|c| c.first <= sample) - 1
+    }
+
+    /// Where samples `from..to` of chunk `c` lie in the file: their first byte's
+    /// offset and their length in bytes. `c.first <= from < to <= c.first +
+    /// c.samples`. O(1).
+    fn span(&self, c: &AudioChunk, from: u64, to: u64) -> (u64, u64) {
+        match &self.sizes {
+            AudioSizes::Identical(size) => {
+                let size = u64::from(*size);
+                (c.offset.saturating_add((from - c.first) * size), (to - from) * size)
+            }
+            AudioSizes::PerSample(ends) => {
+                // A sample begins where the one before it in its chunk ends.
+                let start = if from == c.first { 0 } else { ends[from as usize - 1] };
+                (c.offset.saturating_add(start), ends[to as usize - 1] - start)
+            }
+        }
+    }
+
+    /// The leading samples that lie wholly inside a file of `file_len` bytes:
+    /// every sample of each chunk that ends inside it, up to the first chunk that
+    /// doesn't, and of that chunk the samples that end before the file does.
+    /// O(chunks), plus O(log samples) in that last chunk when the sizes are listed.
+    fn readable(&self, file_len: u64) -> u64 {
+        let mut held = 0u64;
+        for c in &self.chunks {
+            if c.offset.checked_add(c.len).is_some_and(|end| end <= file_len) {
+                held += u64::from(c.samples);
+                continue;
+            }
+            let Some(room) = file_len.checked_sub(c.offset) else { break };
+            held += match &self.sizes {
+                // A chunk of zero-byte samples that starts inside the file ends
+                // inside it too, so it never reaches here.
+                AudioSizes::Identical(size) => {
+                    room.checked_div(u64::from(*size)).map_or(u64::from(c.samples), |n| n.min(u64::from(c.samples)))
+                }
+                AudioSizes::PerSample(ends) => {
+                    let first = c.first as usize;
+                    ends[first..first + c.samples as usize].partition_point(|&end| end <= room) as u64
+                }
+            };
+            break;
+        }
+        held
+    }
+}
+
+/// Read `span` onto the end of `buf`. The span must lie inside the file before
+/// its bytes are allocated: its length is the file's word.
+fn read_audio_span<R: Read + Seek>(
+    reader: &mut R,
+    file_len: &mut u64,
+    span: AudioSpan,
+    buf: &mut Vec<u8>,
+) -> Result<()> {
+    check_span_in_file(reader, file_len, span.offset, span.len, "audio samples", span.first)?;
+    let at = buf.len();
+    grow_zeroed(buf, span.len)?;
+    reader.seek(SeekFrom::Start(span.offset))?;
+    reader.read_exact(&mut buf[at..])?;
+    Ok(())
+}
+
 /// Chunk offsets from `co64` (preferred when present) or `stco`, decoded via
 /// `mp4-atom`'s leaf parsers.
 fn read_chunk_offsets(stbl: &[u8]) -> Result<Vec<u64>> {
@@ -897,6 +1117,12 @@ fn read_chunk_offsets(stbl: &[u8]) -> Result<Vec<u64>> {
 
 fn sample_size(index: &[Sample], frame_no: u64) -> Result<u32> {
     sample_at(index, frame_no).map(|s| s.size)
+}
+
+/// Whether sample `s` lies wholly inside a file of `file_len` bytes (a sample whose
+/// end overflows `u64` does not).
+fn sample_in_file(s: &Sample, file_len: u64) -> bool {
+    s.offset.checked_add(u64::from(s.size)).is_some_and(|end| end <= file_len)
 }
 
 fn sample_at(index: &[Sample], frame_no: u64) -> Result<Sample> {

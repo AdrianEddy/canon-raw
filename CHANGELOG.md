@@ -8,6 +8,14 @@ All notable changes to `canon-raw` are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `CrmMovie::readable_frame_count`: the leading frames whose compressed video sample and
+  timed-metadata sample both lie inside the file, passed through from
+  `crm_container::CrmContainer::readable_frame_count`. A decoder that plays a recording
+  cut short up to this count reaches its end instead of failing on the first missing
+  frame.
+
 ### Fixed
 
 - Metal init aborted the process: `CrmMetalInit` handed the SDK the bare `id<MTLDevice>` /
